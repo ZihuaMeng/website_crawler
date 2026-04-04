@@ -98,7 +98,8 @@ Phase 1 validation currently includes:
   - crawl-delay timing
   - durable fetch diagnostics
   - normalization edge cases
-
+- EC2 Smoke Test for Fetching
+  
 ## Notes
 
 - Treat `pt-crawl` as the main downstream contract.
