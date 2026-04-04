@@ -1,0 +1,14 @@
+.DS_Store
+task_plan.md
+findings.md
+progress.md
+
+/bin/
+/build/
+/crawler.jar
+/job-*.jar
+/__worker*-current.jar
+/test_results.json
+
+/worker*/
+/tmp/
