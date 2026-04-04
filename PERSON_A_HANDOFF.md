@@ -1,8 +1,8 @@
-# Person A Handoff Contract
+# Handoff
 
 ## Scope
 
-Person A owns the crawler core:
+The crawler core:
 
 - URL normalization and extraction guardrails
 - robots fetch and robots allow/deny decisions
@@ -143,7 +143,7 @@ These were intentionally left for later phases:
 - HTML parser replacement
 - large-response limits and retry policy redesign
 
-## Recommended Person B Assumptions
+## Recommended Assumptions
 
 - Consume `pt-crawl` as the crawler-core output contract.
 - Treat `pt-hosts` as operational metadata, not as a frontier scheduler source of truth.
