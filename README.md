@@ -99,7 +99,7 @@ Phase 1 validation currently includes:
   - durable fetch diagnostics
   - normalization edge cases
 
-## Handoff Notes For Person B
+## Notes
 
 - Treat `pt-crawl` as the main downstream contract.
 - Treat `pt-hosts` as crawler-core state plus operational metadata.
