@@ -35,7 +35,7 @@
   - durable fetch diagnostics
   - normalization edge cases
 
-Run the local harness from the project root with:
+Run the local harness from the `crawler_core/` directory with:
 
 ```sh
 sh ./run_phase1_regression.sh

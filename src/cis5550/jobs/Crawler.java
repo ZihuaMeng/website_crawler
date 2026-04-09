@@ -1,6 +1,8 @@
 package cis5550.jobs;
 
 import cis5550.flame.FlameContext;
+import cis5550.flame.FlamePair;
+import cis5550.flame.FlamePairRDD;
 import cis5550.flame.FlameRDD;
 import cis5550.kvs.KVSClient;
 import cis5550.kvs.Row;
@@ -15,6 +17,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -34,6 +37,11 @@ public class Crawler {
     private static final String CONTENT_TABLE = "pt-content"; // EC1
     private static final String PENDING_ANCHOR_TABLE = "pt-pending-anchors"; // EC3 staging
     private static final String FETCH_ERROR_TABLE = "pt-fetch-errors";
+    private static final String FRONTIER_TABLE = "pt-frontier";
+    private static final String META_TABLE = "pt-crawl-meta";
+    private static final String METRICS_TABLE = "pt-crawl-metrics";
+    private static final String META_ROW = "state";
+    private static final int FRONTIER_CHECKPOINT_INTERVAL = 5;
 
     private static final String USER_AGENT = "cis5550-crawler";
 
@@ -44,6 +52,9 @@ public class Crawler {
     private static final String LENGTH_COL = "length";
     private static final String PAGE_COL = "page";
     private static final String CANONICAL_URL_COL = "canonicalURL";
+    private static final String CONTENT_HASH_COL = "contentHash";
+    private static final String FETCHED_AT_COL = "fetchedAt";
+    private static final String REDIRECT_TARGET_URL_COL = "redirectTargetURL";
 
     private static final String STAGE_ROBOTS_FETCH = "robots-fetch";
     private static final String STAGE_HEAD_REQUEST = "head-request";
@@ -66,14 +77,21 @@ public class Crawler {
             "(?is)<\\s*a\\b([^>]*)>");
 
     public static void run(FlameContext ctx, String[] args) throws Exception {
-        if (args == null || args.length < 1 || args.length > 2 || args[0] == null || args[0].trim().isEmpty()) {
-            ctx.output("ERROR: usage: Crawler <seedURL> [blacklistTable]");
+        if (args == null || args.length < 1 || args.length > 4 || args[0] == null || args[0].trim().isEmpty()) {
+            ctx.output("ERROR: usage: Crawler <seedURL> [blacklistTable] [pageLimit]");
             return;
         }
 
         final String kvsCoordinator = ctx.getKVS().getCoordinator();
-        final String blacklistTable = (args.length >= 2) ? args[1] : null;
+
+        // args[1]: blacklist table name (use "-" or omit for none)
+        final String blacklistArg = (args.length >= 2) ? args[1] : null;
+        final String blacklistTable = (blacklistArg != null && !blacklistArg.equals("-") && !blacklistArg.isBlank())
+                ? blacklistArg : null;
         final List<String> blacklistPatterns = loadBlacklistPatterns(ctx.getKVS(), blacklistTable);
+
+        // args[2]: optional page limit (0 or omit for unlimited)
+        final int pageLimit = parsePageLimit(args.length >= 3 ? args[2] : null);
 
         String seed = normalizeSeedUrl(args[0]);
         if (seed == null) {
@@ -85,12 +103,52 @@ public class Crawler {
             return;
         }
 
-        FlameRDD urlQueue = ctx.parallelize(List.of(seed));
+        FlameRDD urlQueue;
+        int iteration;
+
+        // NEW FEATURE: save and load frontier URLs for better resuming after failure or stop
+        List<String> savedFrontier = loadFrontier(ctx.getKVS());
+        if (!savedFrontier.isEmpty()) {
+            System.out.println("[Crawler] Resuming from saved frontier (" + savedFrontier.size() + " URLs)");
+            urlQueue = ctx.parallelize(savedFrontier);
+            iteration = loadIteration(ctx.getKVS());
+            int alreadyCrawled = ctx.getKVS().count(CRAWL_TABLE);
+            System.out.println("[Crawler] Already crawled: " + alreadyCrawled + ", resuming at iteration " + iteration);
+        } else {
+            System.out.println("[Crawler] Fresh crawl from seed: " + seed);
+            urlQueue = ctx.parallelize(List.of(seed));
+            iteration = 0;
+        }
 
         while (urlQueue.count() > 0) {
-            FlameRDD nextQueue = urlQueue.flatMap(url -> processUrl(url, kvsCoordinator, blacklistPatterns));
+            // Check page limit before processing the next frontier batch
+            if (pageLimit > 0) {
+                int crawled = ctx.getKVS().count(CRAWL_TABLE);
+                if (crawled >= pageLimit) {
+                    System.out.println("[Crawler] Page limit reached: " + crawled + " >= " + pageLimit);
+                    break;
+                }
+            }
+
+            FlameRDD nextQueue = urlQueue.flatMap(url -> processUrl(url, kvsCoordinator, blacklistPatterns, pageLimit));
             urlQueue.destroy();
-            urlQueue = nextQueue.distinct();
+            FrontierBatch frontierBatch = dedupeFrontierBatch(nextQueue);
+            urlQueue = frontierBatch.urls;
+            iteration++;
+            long checkpointSaveMillis = 0L;
+
+            // Checkpoint frontier and metadata periodically
+            if (iteration % FRONTIER_CHECKPOINT_INTERVAL == 0) {
+                long checkpointStart = System.currentTimeMillis();
+                saveFrontier(ctx.getKVS(), urlQueue);
+                checkpointSaveMillis = System.currentTimeMillis() - checkpointStart;
+                saveMetadata(ctx.getKVS(), iteration, pageLimit);
+                System.out.println("[Crawler] Checkpoint at iteration " + iteration
+                        + ", crawled=" + ctx.getKVS().count(CRAWL_TABLE)
+                        + ", frontier=" + urlQueue.count());
+            }
+            writeIterationMetrics(ctx.getKVS(), iteration, frontierBatch.beforeDedupCount,
+                    frontierBatch.afterDedupCount, checkpointSaveMillis);
 
             try {
                 Thread.sleep(50);
@@ -100,17 +158,199 @@ public class Crawler {
             }
         }
 
+        // Save frontier for resume or clear if all done
+        int finalCount = ctx.getKVS().count(CRAWL_TABLE);
+        boolean frontierEmpty = urlQueue.count() == 0;
+        if (frontierEmpty) {
+            clearFrontier(ctx.getKVS());
+            ctx.getKVS().put(META_TABLE, META_ROW, "status", "completed");
+        } else {
+            saveFrontier(ctx.getKVS(), urlQueue);
+            ctx.getKVS().put(META_TABLE, META_ROW, "status", "paused");
+        }
         urlQueue.destroy();
-        ctx.output("OK");
+        saveMetadata(ctx.getKVS(), iteration, pageLimit);
+        ctx.output("OK (crawled " + finalCount + " pages)");
+    }
+
+    // NEW FEATURE: Add support for page limit argument
+    // 
+    private static int parsePageLimit(String arg) {
+        if (arg == null || arg.isBlank() || arg.equals("-")) {
+            return 0;
+        }
+        try {
+            int value = Integer.parseInt(arg.trim());
+            return Math.max(0, value);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    // NEW FEATURE: Frontier persistence helpers
+    private static void saveFrontier(KVSClient kvs, FlameRDD urlQueue) {
+        try {
+            // Collect URLs from RDD and write each as a row in pt-frontier
+            List<String> urls = urlQueue.collect();
+            // Clear old frontier first
+            clearFrontier(kvs);
+            for (int i = 0; i < urls.size(); i++) {
+                kvs.put(FRONTIER_TABLE, String.valueOf(i), "url", urls.get(i));
+            }
+        } catch (Exception e) {
+            System.err.println("[Crawler] WARNING: failed to save frontier: " + e.getMessage());
+        }
+    }
+
+    private static List<String> loadFrontier(KVSClient kvs) {
+        List<String> urls = new ArrayList<>();
+        try {
+            if (kvs.count(FRONTIER_TABLE) == 0) {
+                return urls;
+            }
+            Iterator<Row> iter = kvs.scan(FRONTIER_TABLE);
+            while (iter.hasNext()) {
+                Row row = iter.next();
+                String url = row.get("url");
+                if (url != null && !url.isBlank()) {
+                    urls.add(url);
+                }
+            }
+        } catch (Exception e) {
+            // Table doesn't exist or is empty — fresh start
+        }
+        return urls;
+    }
+
+    private static void clearFrontier(KVSClient kvs) {
+        try {
+            kvs.delete(FRONTIER_TABLE);
+        } catch (Exception e) {
+            // Ignore — table may not exist
+        }
+    }
+
+    // NEW FEATURE: Metadata checkpoint helpers
+    private static void saveMetadata(KVSClient kvs, int iteration, int pageLimit) {
+        try {
+            kvs.put(META_TABLE, META_ROW, "iteration", String.valueOf(iteration));
+            kvs.put(META_TABLE, META_ROW, "pageLimit", String.valueOf(pageLimit));
+            kvs.put(META_TABLE, META_ROW, "crawled", String.valueOf(kvs.count(CRAWL_TABLE)));
+            kvs.put(META_TABLE, META_ROW, "timestamp", String.valueOf(System.currentTimeMillis()));
+            kvs.put(META_TABLE, META_ROW, "status", "running");
+        } catch (Exception e) {
+            System.err.println("[Crawler] WARNING: failed to save metadata: " + e.getMessage());
+        }
+    }
+
+    private static int loadIteration(KVSClient kvs) {
+        try {
+            byte[] val = kvs.get(META_TABLE, META_ROW, "iteration");
+            if (val != null) {
+                return Integer.parseInt(new String(val).trim());
+            }
+        } catch (Exception e) {
+            // Ignore
+        }
+        return 0;
+    }
+
+    private static FrontierBatch dedupeFrontierBatch(FlameRDD nextQueue) throws Exception {
+        FlameRDD normalizedQueue = nextQueue.flatMap(url -> {
+            String normalized = normalizeSeedUrl(url);
+            return normalized == null ? Collections.emptyList() : List.of(normalized);
+        });
+        nextQueue.destroy();
+
+        int beforeDedupCount = normalizedQueue.count();
+
+        FlamePairRDD keyedQueue = normalizedQueue.mapToPair(url ->
+                new FlamePair(Hasher.hash(url), encodeFrontierBucket(url)));
+        normalizedQueue.destroy();
+
+        FlamePairRDD dedupedBuckets = keyedQueue.foldByKey("",
+                (left, right) -> mergeFrontierBuckets(left, right));
+        keyedQueue.destroy();
+
+        FlameRDD dedupedQueue = dedupedBuckets.flatMap(pair -> decodeFrontierBucket(pair._2()));
+        dedupedBuckets.destroy();
+
+        int afterDedupCount = dedupedQueue.count();
+        return new FrontierBatch(dedupedQueue, beforeDedupCount, afterDedupCount);
+    }
+
+    private static String encodeFrontierBucket(String normalizedUrl) {
+        if (normalizedUrl == null || normalizedUrl.isBlank()) {
+            return "";
+        }
+        return Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(normalizedUrl.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String mergeFrontierBuckets(String left, String right) {
+        LinkedHashSet<String> values = new LinkedHashSet<>();
+        addEncodedFrontierValues(values, left);
+        addEncodedFrontierValues(values, right);
+        return String.join("\n", values);
+    }
+
+    private static void addEncodedFrontierValues(Set<String> values, String encodedBucket) {
+        if (encodedBucket == null || encodedBucket.isBlank()) {
+            return;
+        }
+        for (String part : encodedBucket.split("\n")) {
+            if (part != null && !part.isBlank()) {
+                values.add(part);
+            }
+        }
+    }
+
+    private static Iterable<String> decodeFrontierBucket(String encodedBucket) {
+        if (encodedBucket == null || encodedBucket.isBlank()) {
+            return Collections.emptyList();
+        }
+        List<String> urls = new ArrayList<>();
+        for (String encoded : encodedBucket.split("\n")) {
+            if (encoded == null || encoded.isBlank()) {
+                continue;
+            }
+            byte[] decoded = Base64.getUrlDecoder().decode(encoded);
+            String url = new String(decoded, StandardCharsets.UTF_8);
+            if (!url.isBlank()) {
+                urls.add(url);
+            }
+        }
+        return urls;
+    }
+
+    private static void writeIterationMetrics(KVSClient kvs,
+                                              int iteration,
+                                              int frontierBeforeDedup,
+                                              int frontierAfterDedup,
+                                              long checkpointSaveMillis) {
+        try {
+            Row metricsRow = new Row(String.format(Locale.ROOT, "%08d", iteration));
+            metricsRow.put("iteration", Integer.toString(iteration));
+            metricsRow.put("timestamp", Long.toString(System.currentTimeMillis()));
+            metricsRow.put("frontierBeforeDedup", Integer.toString(frontierBeforeDedup));
+            metricsRow.put("frontierAfterDedup", Integer.toString(frontierAfterDedup));
+            metricsRow.put("dedupDropped", Integer.toString(Math.max(0, frontierBeforeDedup - frontierAfterDedup)));
+            metricsRow.put("crawled", Integer.toString(kvs.count(CRAWL_TABLE)));
+            metricsRow.put("checkpointSaveMillis", Long.toString(Math.max(0L, checkpointSaveMillis)));
+            kvs.putRow(METRICS_TABLE, metricsRow);
+        } catch (Exception e) {
+            System.err.println("[Crawler] WARNING: failed to write metrics: " + e.getMessage());
+        }
     }
 
     // FIX #2: Top-level try-catch so a single URL's network/parse error
     //         cannot kill the entire Flame job.
     private static Iterable<String> processUrl(String rawUrl,
                                                String kvsCoordinator,
-                                               List<String> blacklistPatterns) {
+                                               List<String> blacklistPatterns,
+                                               int pageLimit) {
         try {
-            return processUrlInner(rawUrl, kvsCoordinator, blacklistPatterns);
+            return processUrlInner(rawUrl, kvsCoordinator, blacklistPatterns, pageLimit);
         } catch (Exception e) {
             return Collections.emptyList();
         }
@@ -118,7 +358,8 @@ public class Crawler {
 
     private static Iterable<String> processUrlInner(String rawUrl,
                                                     String kvsCoordinator,
-                                                    List<String> blacklistPatterns) throws Exception {
+                                                    List<String> blacklistPatterns,
+                                                    int pageLimit) throws Exception {
         KVSClient kvs = null;
         String url = null;
         ParsedUrl parsed = null;
@@ -136,6 +377,12 @@ public class Crawler {
             }
 
             kvs = new KVSClient(kvsCoordinator);
+
+            // Check page limit before doing any work for this URL
+            if (pageLimit > 0 && kvs.count(CRAWL_TABLE) >= pageLimit) {
+                return Collections.emptyList();
+            }
+
             String urlKey = Hasher.hash(url);
 
             Row existing = kvs.getRow(CRAWL_TABLE, urlKey);
@@ -187,10 +434,12 @@ public class Crawler {
 
             if (REDIRECT_CODES.contains(head.statusCode)) {
                 crawlRow.put(RESPONSE_CODE_COL, Integer.toString(head.statusCode));
-                kvs.putRow(CRAWL_TABLE, crawlRow);
-
                 String location = getHeaderIgnoreCase(head.headers, "Location");
                 String redirected = normalizeUrl(location, url);
+                if (redirected != null) {
+                    crawlRow.put(REDIRECT_TARGET_URL_COL, redirected);
+                }
+                kvs.putRow(CRAWL_TABLE, crawlRow);
                 if (redirected != null && !matchesBlacklist(redirected, blacklistPatterns)) {
                     return List.of(redirected);
                 }
@@ -220,16 +469,21 @@ public class Crawler {
             }
 
             String contentHash = hashBytesSHA1(get.body);
+            crawlRow.put(CONTENT_HASH_COL, contentHash);
+            crawlRow.put(FETCHED_AT_COL, Long.toString(System.currentTimeMillis()));
             Row contentRow = kvs.getRow(CONTENT_TABLE, contentHash);
             if (contentRow == null) {
                 Row newContentRow = new Row(contentHash);
                 newContentRow.put(CANONICAL_URL_COL, url);
                 kvs.putRow(CONTENT_TABLE, newContentRow);
+                crawlRow.put(CANONICAL_URL_COL, url);
                 crawlRow.put(PAGE_COL, get.body);
             } else {
                 String canonical = contentRow.get(CANONICAL_URL_COL);
                 if (canonical != null) {
                     crawlRow.put(CANONICAL_URL_COL, canonical);
+                } else {
+                    crawlRow.put(CANONICAL_URL_COL, url);
                 }
             }
 
@@ -1127,6 +1381,18 @@ public class Crawler {
         byte[] body = new byte[0];
         String contentType;
         String contentLength;
+    }
+
+    private static class FrontierBatch implements Serializable {
+        final FlameRDD urls;
+        final int beforeDedupCount;
+        final int afterDedupCount;
+
+        FrontierBatch(FlameRDD urls, int beforeDedupCount, int afterDedupCount) {
+            this.urls = urls;
+            this.beforeDedupCount = beforeDedupCount;
+            this.afterDedupCount = afterDedupCount;
+        }
     }
 
     private static class ExtractionResult implements Serializable {

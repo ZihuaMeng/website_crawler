@@ -52,7 +52,7 @@ public class Phase1RegressionHarness {
   private Phase1RegressionHarness(Path projectRoot) throws Exception {
     this.projectRoot = projectRoot.toAbsolutePath().normalize();
     this.processUrlMethod = Crawler.class.getDeclaredMethod(
-            "processUrl", String.class, String.class, List.class);
+            "processUrl", String.class, String.class, List.class, int.class);
     this.processUrlMethod.setAccessible(true);
     this.normalizeUrlMethod = Crawler.class.getDeclaredMethod(
             "normalizeUrl", String.class, String.class);
@@ -379,7 +379,7 @@ public class Phase1RegressionHarness {
 
   private List<String> processUrl(String url) throws Exception {
     @SuppressWarnings("unchecked")
-    Iterable<String> raw = (Iterable<String>) processUrlMethod.invoke(null, url, kvsCoordinatorAddress, Collections.emptyList());
+    Iterable<String> raw = (Iterable<String>) processUrlMethod.invoke(null, url, kvsCoordinatorAddress, Collections.emptyList(), 0);
     List<String> out = new ArrayList<>();
     for (String value : raw) {
       out.add(value);
